@@ -7,6 +7,14 @@ Zero-`cgo` Go bindings for [`lyon`](https://github.com/nical/lyon) powered by [`
 
 Tessellates 2D vector paths and SVG path strings into GPU-ready vertex and triangle buffers with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
 
+#### Features
+
+- **Fill & Stroke Tessellation** — `Path.Fill`, `Path.Stroke`, `FillSvg`, and `StrokeSvg` with configurable winding rule (`FillRuleNonZero`, `FillRuleEvenOdd`), line caps (`LineCapButt`, `LineCapSquare`, `LineCapRound`), and joins (`LineJoinMiter`, `LineJoinMiterClip`, `LineJoinRound`, `LineJoinBevel`).
+- **Zero-Allocation Frame Loops** — `Path.FillInto`, `Path.StrokeInto`, and `Path.StrokeWithNormalsInto` write directly into caller-owned slices, returning `LyonErrorBufferTooSmall` with exact required counts on overflow.
+- **Anti-Aliasing Normals** — `Path.StrokeWithNormals` and `Path.StrokeWithNormalsInto` emit `NormalVertex{X, Y, Nx, Ny}` carrying mitered outward unit normals for GPU shader feathering.
+- **Dashed Strokes** — Set `Dash` and `DashOffset` on `StrokeOptions` for SVG/Canvas2D-compatible dashed stroking.
+- **2D Transforms & Tight Bounding Boxes** — `Path.Transformed(Transform)` and `Path.BoundingBox() Rect`.
+
 #### Usage
 
 ```sh
@@ -24,14 +32,24 @@ if err != nil {
 }
 defer path.Close()
 
-mesh, err := path.Fill(lyon.DefaultFillOptions())
+// Transform and query tight AABB.
+moved := path.Transformed(lyon.Transform{M11: 1, M22: 1, M31: 16, M32: 16})
+defer moved.Close()
+bounds := moved.BoundingBox()
+_ = bounds
+
+// Dashed stroke with outward normals for GPU anti-aliasing.
+opts := lyon.DefaultStrokeOptions()
+opts.LineWidth = 2.0
+opts.LineCap = lyon.LineCapRound
+opts.Dash = []float32{8, 4}
+
+mesh, err := moved.StrokeWithNormals(opts)
 if err != nil {
 	log.Fatal(err)
 }
-// Upload mesh.Vertices ([]lyon.Vertex) and mesh.Triangles ([]lyon.Triangle) to your GPU.
+// Upload mesh.Vertices ([]lyon.NormalVertex) and mesh.Triangles ([]lyon.Triangle) to your GPU.
 ```
-
-For zero-allocation frame loops, call `path.FillInto(opts, vertices, triangles)` or `path.StrokeInto(opts, vertices, triangles)` to tessellate directly into caller-owned slices, or use `lyon.FillSvg` / `lyon.StrokeSvg` for SVG `d` strings.
 
 #### Benchmarks
 

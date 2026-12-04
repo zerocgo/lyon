@@ -1,8 +1,12 @@
+use std::borrow::Cow;
 use std::sync::Mutex;
 
-use lyon_path::Winding;
 use lyon_path::builder::BorderRadii;
-use lyon_path::geom::{Angle, ArcFlags, Box2D, SvgArc, point, vector};
+use lyon_path::geom::{
+    Angle, ArcFlags, Box2D, CubicBezierSegment, QuadraticBezierSegment, SvgArc, point, vector,
+};
+use lyon_path::iterator::PathIterator;
+use lyon_path::{PathEvent, Winding};
 use lyon_tessellation::{
     BuffersBuilder, FillGeometryBuilder, FillTessellator, FillVertex, GeometryBuilder,
     GeometryBuilderError, StrokeGeometryBuilder, StrokeTessellator, StrokeVertex, VertexBuffers,
@@ -14,8 +18,9 @@ use svgtypes::{PathParser, PathSegment};
 #[allow(clippy::needless_pass_by_value)]
 pub mod lyon {
     use super::{
-        Angle, ArcFlags, BorderRadii, Box2D, BuffersBuilder, FillGeometryBuilder, FillTessellator,
-        FillVertex, GeometryBuilder, GeometryBuilderError, Mutex, PathParser, PathSegment,
+        Angle, ArcFlags, BorderRadii, Box2D, BuffersBuilder, Cow, CubicBezierSegment,
+        FillGeometryBuilder, FillTessellator, FillVertex, GeometryBuilder, GeometryBuilderError,
+        Mutex, PathEvent, PathIterator, PathParser, PathSegment, QuadraticBezierSegment,
         StrokeGeometryBuilder, StrokeTessellator, StrokeVertex, SvgArc, VertexBuffers, VertexId,
         Winding, point, vector,
     };
@@ -32,6 +37,35 @@ pub mod lyon {
     pub struct Vertex {
         pub x: f32,
         pub y: f32,
+    }
+
+    #[scarf(pod)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct NormalVertex {
+        pub x: f32,
+        pub y: f32,
+        pub nx: f32,
+        pub ny: f32,
+    }
+
+    #[scarf(pod)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Transform {
+        pub m11: f32,
+        pub m12: f32,
+        pub m21: f32,
+        pub m22: f32,
+        pub m31: f32,
+        pub m32: f32,
+    }
+
+    #[scarf(pod)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Rect {
+        pub min_x: f32,
+        pub min_y: f32,
+        pub max_x: f32,
+        pub max_y: f32,
     }
 
     #[scarf(pod)]
@@ -81,19 +115,28 @@ pub mod lyon {
     }
 
     #[scarf(record)]
-    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[derive(Debug, Clone, PartialEq)]
     pub struct StrokeOptions {
         pub line_width: f32,
         pub tolerance: f32,
         pub line_cap: LineCap,
         pub line_join: LineJoin,
         pub miter_limit: f32,
+        pub dash: Vec<f32>,
+        pub dash_offset: f32,
     }
 
     #[scarf(record)]
     #[derive(Debug, Clone, PartialEq)]
     pub struct Mesh {
         pub vertices: Vec<Vertex>,
+        pub triangles: Vec<Triangle>,
+    }
+
+    #[scarf(record)]
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct NormalMesh {
+        pub vertices: Vec<NormalVertex>,
         pub triangles: Vec<Triangle>,
     }
 
@@ -143,17 +186,21 @@ pub mod lyon {
         lyon_tessellation::FillOptions::tolerance(tolerance).with_fill_rule(rule)
     }
 
-    fn to_stroke_options(opts: StrokeOptions) -> lyon_tessellation::StrokeOptions {
+    fn stroke_tolerance(opts: &StrokeOptions) -> f32 {
+        if opts.tolerance > 0.0 && opts.tolerance.is_finite() {
+            opts.tolerance
+        } else {
+            lyon_tessellation::StrokeOptions::DEFAULT_TOLERANCE
+        }
+    }
+
+    fn to_stroke_options(opts: &StrokeOptions) -> lyon_tessellation::StrokeOptions {
         let line_width = if opts.line_width > 0.0 && opts.line_width.is_finite() {
             opts.line_width
         } else {
             lyon_tessellation::StrokeOptions::DEFAULT_LINE_WIDTH
         };
-        let tolerance = if opts.tolerance > 0.0 && opts.tolerance.is_finite() {
-            opts.tolerance
-        } else {
-            lyon_tessellation::StrokeOptions::DEFAULT_TOLERANCE
-        };
+        let tolerance = stroke_tolerance(opts);
         let miter_limit = if opts.miter_limit > 0.0 && opts.miter_limit.is_finite() {
             opts.miter_limit
         } else {
@@ -177,15 +224,251 @@ pub mod lyon {
             .with_miter_limit(miter_limit)
     }
 
-    struct SliceGeometryBuilder<'a> {
-        vertices: &'a mut [Vertex],
+    fn dash_path(
+        path: &lyon_path::Path,
+        dash: &[f32],
+        dash_offset: f32,
+        tolerance: f32,
+    ) -> Option<lyon_path::Path> {
+        const EPS: f32 = 1e-6;
+        if dash.is_empty() || dash.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return None;
+        }
+        let mut pattern = Vec::with_capacity(if dash.len().is_multiple_of(2) {
+            dash.len()
+        } else {
+            dash.len() * 2
+        });
+        pattern.extend_from_slice(dash);
+        if !dash.len().is_multiple_of(2) {
+            pattern.extend_from_slice(dash);
+        }
+        let pattern_len: f32 = pattern.iter().sum();
+        if !pattern_len.is_finite() || pattern_len <= EPS || !pattern.iter().any(|&v| v > EPS) {
+            return None;
+        }
+
+        let initial_offset = if dash_offset.is_finite() {
+            dash_offset.rem_euclid(pattern_len)
+        } else {
+            0.0
+        };
+
+        let init_state = || -> (usize, f32, bool) {
+            let mut offset = initial_offset;
+            let mut idx = 0usize;
+            let mut drawing = true;
+            for _ in 0..pattern.len() * 2 {
+                let len = pattern[idx];
+                if len <= EPS {
+                    idx = (idx + 1) % pattern.len();
+                    drawing = !drawing;
+                    continue;
+                }
+                if offset < len - EPS {
+                    return (idx, len - offset, drawing);
+                }
+                offset = (offset - len).max(0.0);
+                idx = (idx + 1) % pattern.len();
+                drawing = !drawing;
+            }
+            for (i, &len) in pattern.iter().enumerate() {
+                if len > EPS {
+                    return (i, len, i.is_multiple_of(2));
+                }
+            }
+            (0, pattern[0], true)
+        };
+
+        let advance_pattern = |dash_idx: &mut usize, remaining: &mut f32, drawing: &mut bool| {
+            for _ in 0..pattern.len() {
+                *dash_idx = (*dash_idx + 1) % pattern.len();
+                *drawing = !*drawing;
+                *remaining = pattern[*dash_idx];
+                if *remaining > EPS {
+                    return;
+                }
+            }
+        };
+
+        let emit_segment = |builder: &mut lyon_path::path::Builder,
+                            from: lyon_path::math::Point,
+                            to: lyon_path::math::Point,
+                            dash_idx: &mut usize,
+                            remaining: &mut f32,
+                            drawing: &mut bool,
+                            in_dash_subpath: &mut bool| {
+            let seg_len = (to - from).length();
+            if !seg_len.is_finite() || seg_len <= EPS {
+                return;
+            }
+            let mut pos = 0.0_f32;
+            while pos < seg_len - EPS {
+                let step = remaining.min(seg_len - pos);
+                let t0 = pos / seg_len;
+                let t1 = (pos + step) / seg_len;
+                let p0 = from.lerp(to, t0);
+                let p1 = from.lerp(to, t1);
+                if *drawing {
+                    if !*in_dash_subpath {
+                        builder.begin(p0);
+                        *in_dash_subpath = true;
+                    }
+                    builder.line_to(p1);
+                }
+                pos += step;
+                *remaining -= step;
+                if *remaining <= EPS {
+                    if *drawing && *in_dash_subpath {
+                        builder.end(false);
+                        *in_dash_subpath = false;
+                    }
+                    advance_pattern(dash_idx, remaining, drawing);
+                }
+            }
+        };
+
+        let mut builder = lyon_path::Path::builder();
+        let mut dash_idx = 0usize;
+        let mut remaining = 0.0_f32;
+        let mut drawing = true;
+        let mut in_dash_subpath = false;
+
+        for event in path.iter().flattened(tolerance) {
+            match event {
+                PathEvent::Begin { .. } => {
+                    if in_dash_subpath {
+                        builder.end(false);
+                        in_dash_subpath = false;
+                    }
+                    (dash_idx, remaining, drawing) = init_state();
+                }
+                PathEvent::Line { from, to } => {
+                    emit_segment(
+                        &mut builder,
+                        from,
+                        to,
+                        &mut dash_idx,
+                        &mut remaining,
+                        &mut drawing,
+                        &mut in_dash_subpath,
+                    );
+                }
+                PathEvent::End { last, first, close } => {
+                    if close {
+                        emit_segment(
+                            &mut builder,
+                            last,
+                            first,
+                            &mut dash_idx,
+                            &mut remaining,
+                            &mut drawing,
+                            &mut in_dash_subpath,
+                        );
+                    }
+                    if in_dash_subpath {
+                        builder.end(false);
+                        in_dash_subpath = false;
+                    }
+                }
+                PathEvent::Quadratic { .. } | PathEvent::Cubic { .. } => {}
+            }
+        }
+        if in_dash_subpath {
+            builder.end(false);
+        }
+
+        Some(builder.build())
+    }
+
+    fn prepare_stroke_path<'a>(
+        path: &'a lyon_path::Path,
+        opts: &StrokeOptions,
+    ) -> Cow<'a, lyon_path::Path> {
+        if let Some(dashed) = dash_path(path, &opts.dash, opts.dash_offset, stroke_tolerance(opts))
+        {
+            Cow::Owned(dashed)
+        } else {
+            Cow::Borrowed(path)
+        }
+    }
+
+    fn path_bounding_box(path: &lyon_path::Path) -> Rect {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut has_points = false;
+
+        let mut include = |p: lyon_path::math::Point| {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+            has_points = true;
+        };
+
+        for event in path.iter() {
+            match event {
+                PathEvent::Begin { at } => include(at),
+                PathEvent::Line { from, to } => {
+                    include(from);
+                    include(to);
+                }
+                PathEvent::Quadratic { from, ctrl, to } => {
+                    let bbox = QuadraticBezierSegment { from, ctrl, to }.bounding_box();
+                    include(bbox.min);
+                    include(bbox.max);
+                }
+                PathEvent::Cubic {
+                    from,
+                    ctrl1,
+                    ctrl2,
+                    to,
+                } => {
+                    let bbox = CubicBezierSegment {
+                        from,
+                        ctrl1,
+                        ctrl2,
+                        to,
+                    }
+                    .bounding_box();
+                    include(bbox.min);
+                    include(bbox.max);
+                }
+                PathEvent::End { last, first, .. } => {
+                    include(last);
+                    include(first);
+                }
+            }
+        }
+
+        if !has_points {
+            return Rect {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 0.0,
+            };
+        }
+
+        Rect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+
+    struct SliceGeometryBuilder<'a, V> {
+        vertices: &'a mut [V],
         triangles: &'a mut [Triangle],
         vertex_count: usize,
         triangle_count: usize,
     }
 
-    impl<'a> SliceGeometryBuilder<'a> {
-        fn new(vertices: &'a mut [Vertex], triangles: &'a mut [Triangle]) -> Self {
+    impl<'a, V> SliceGeometryBuilder<'a, V> {
+        fn new(vertices: &'a mut [V], triangles: &'a mut [Triangle]) -> Self {
             Self {
                 vertices,
                 triangles,
@@ -194,14 +477,14 @@ pub mod lyon {
             }
         }
 
-        fn push_vertex(&mut self, x: f32, y: f32) -> Result<VertexId, GeometryBuilderError> {
+        fn push_vertex(&mut self, vertex: V) -> Result<VertexId, GeometryBuilderError> {
             let idx = self.vertex_count;
             let Ok(id) = u32::try_from(idx) else {
                 return Err(GeometryBuilderError::TooManyVertices);
             };
             self.vertex_count = idx + 1;
             if let Some(slot) = self.vertices.get_mut(idx) {
-                *slot = Vertex { x, y };
+                *slot = vertex;
             }
             Ok(VertexId(id))
         }
@@ -221,7 +504,7 @@ pub mod lyon {
         }
     }
 
-    impl GeometryBuilder for SliceGeometryBuilder<'_> {
+    impl<V> GeometryBuilder for SliceGeometryBuilder<'_, V> {
         fn add_triangle(&mut self, a: VertexId, b: VertexId, c: VertexId) {
             let idx = self.triangle_count;
             self.triangle_count = idx + 1;
@@ -235,29 +518,44 @@ pub mod lyon {
         }
     }
 
-    impl FillGeometryBuilder for SliceGeometryBuilder<'_> {
+    impl FillGeometryBuilder for SliceGeometryBuilder<'_, Vertex> {
         fn add_fill_vertex(
             &mut self,
             vertex: FillVertex<'_>,
         ) -> Result<VertexId, GeometryBuilderError> {
             let pos = vertex.position();
-            self.push_vertex(pos.x, pos.y)
+            self.push_vertex(Vertex { x: pos.x, y: pos.y })
         }
     }
 
-    impl StrokeGeometryBuilder for SliceGeometryBuilder<'_> {
+    impl StrokeGeometryBuilder for SliceGeometryBuilder<'_, Vertex> {
         fn add_stroke_vertex(
             &mut self,
             vertex: StrokeVertex<'_, '_>,
         ) -> Result<VertexId, GeometryBuilderError> {
             let pos = vertex.position();
-            self.push_vertex(pos.x, pos.y)
+            self.push_vertex(Vertex { x: pos.x, y: pos.y })
         }
     }
 
-    fn buffers_to_mesh(buffers: VertexBuffers<Vertex, u32>) -> Mesh {
-        let triangles = buffers
-            .indices
+    impl StrokeGeometryBuilder for SliceGeometryBuilder<'_, NormalVertex> {
+        fn add_stroke_vertex(
+            &mut self,
+            vertex: StrokeVertex<'_, '_>,
+        ) -> Result<VertexId, GeometryBuilderError> {
+            let pos = vertex.position();
+            let normal = vertex.normal();
+            self.push_vertex(NormalVertex {
+                x: pos.x,
+                y: pos.y,
+                nx: normal.x,
+                ny: normal.y,
+            })
+        }
+    }
+
+    fn indices_to_triangles(indices: &[u32]) -> Vec<Triangle> {
+        indices
             .as_chunks::<3>()
             .0
             .iter()
@@ -266,8 +564,20 @@ pub mod lyon {
                 i1: tri[1],
                 i2: tri[2],
             })
-            .collect();
+            .collect()
+    }
+
+    fn buffers_to_mesh(buffers: VertexBuffers<Vertex, u32>) -> Mesh {
+        let triangles = indices_to_triangles(&buffers.indices);
         Mesh {
+            vertices: buffers.vertices,
+            triangles,
+        }
+    }
+
+    fn buffers_to_normal_mesh(buffers: VertexBuffers<NormalVertex, u32>) -> NormalMesh {
+        let triangles = indices_to_triangles(&buffers.indices);
+        NormalMesh {
             vertices: buffers.vertices,
             triangles,
         }
@@ -289,12 +599,13 @@ pub mod lyon {
         Ok(buffers_to_mesh(buffers))
     }
 
-    fn stroke_path(path: &lyon_path::Path, opts: StrokeOptions) -> Result<Mesh, LyonError> {
+    fn stroke_path(path: &lyon_path::Path, opts: &StrokeOptions) -> Result<Mesh, LyonError> {
+        let stroke_target = prepare_stroke_path(path, opts);
         let mut buffers: VertexBuffers<Vertex, u32> = VertexBuffers::new();
         let mut tessellator = StrokeTessellator::new();
         tessellator
             .tessellate_path(
-                path,
+                stroke_target.as_ref(),
                 &to_stroke_options(opts),
                 &mut BuffersBuilder::new(&mut buffers, |v: StrokeVertex<'_, '_>| {
                     let pos = v.position();
@@ -303,6 +614,32 @@ pub mod lyon {
             )
             .map_err(|err| LyonError::Tessellation(err.to_string()))?;
         Ok(buffers_to_mesh(buffers))
+    }
+
+    fn stroke_path_with_normals(
+        path: &lyon_path::Path,
+        opts: &StrokeOptions,
+    ) -> Result<NormalMesh, LyonError> {
+        let stroke_target = prepare_stroke_path(path, opts);
+        let mut buffers: VertexBuffers<NormalVertex, u32> = VertexBuffers::new();
+        let mut tessellator = StrokeTessellator::new();
+        tessellator
+            .tessellate_path(
+                stroke_target.as_ref(),
+                &to_stroke_options(opts),
+                &mut BuffersBuilder::new(&mut buffers, |v: StrokeVertex<'_, '_>| {
+                    let pos = v.position();
+                    let normal = v.normal();
+                    NormalVertex {
+                        x: pos.x,
+                        y: pos.y,
+                        nx: normal.x,
+                        ny: normal.y,
+                    }
+                }),
+            )
+            .map_err(|err| LyonError::Tessellation(err.to_string()))?;
+        Ok(buffers_to_normal_mesh(buffers))
     }
 
     fn parse_svg_path(d: &str) -> Result<lyon_path::Path, LyonError> {
@@ -740,13 +1077,31 @@ pub mod lyon {
         }
 
         #[scarf(export)]
+        pub fn transformed(&self, t: Transform) -> Self {
+            let mat = lyon_path::math::Transform::new(t.m11, t.m12, t.m21, t.m22, t.m31, t.m32);
+            Self {
+                inner: self.inner.clone().transformed(&mat),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn bounding_box(&self) -> Rect {
+            path_bounding_box(&self.inner)
+        }
+
+        #[scarf(export)]
         pub fn fill(&self, opts: FillOptions) -> Result<Mesh, LyonError> {
             fill_path(&self.inner, opts)
         }
 
         #[scarf(export)]
         pub fn stroke(&self, opts: StrokeOptions) -> Result<Mesh, LyonError> {
-            stroke_path(&self.inner, opts)
+            stroke_path(&self.inner, &opts)
+        }
+
+        #[scarf(export)]
+        pub fn stroke_with_normals(&self, opts: StrokeOptions) -> Result<NormalMesh, LyonError> {
+            stroke_path_with_normals(&self.inner, &opts)
         }
 
         #[scarf(export)]
@@ -771,10 +1126,35 @@ pub mod lyon {
             vertices: &mut [Vertex],
             triangles: &mut [Triangle],
         ) -> Result<MeshCounts, LyonError> {
+            let stroke_target = prepare_stroke_path(&self.inner, &opts);
             let mut builder = SliceGeometryBuilder::new(vertices, triangles);
             let mut tessellator = StrokeTessellator::new();
             tessellator
-                .tessellate_path(&self.inner, &to_stroke_options(opts), &mut builder)
+                .tessellate_path(
+                    stroke_target.as_ref(),
+                    &to_stroke_options(&opts),
+                    &mut builder,
+                )
+                .map_err(|err| LyonError::Tessellation(err.to_string()))?;
+            builder.finish()
+        }
+
+        #[scarf(export)]
+        pub fn stroke_with_normals_into(
+            &self,
+            opts: StrokeOptions,
+            vertices: &mut [NormalVertex],
+            triangles: &mut [Triangle],
+        ) -> Result<MeshCounts, LyonError> {
+            let stroke_target = prepare_stroke_path(&self.inner, &opts);
+            let mut builder = SliceGeometryBuilder::new(vertices, triangles);
+            let mut tessellator = StrokeTessellator::new();
+            tessellator
+                .tessellate_path(
+                    stroke_target.as_ref(),
+                    &to_stroke_options(&opts),
+                    &mut builder,
+                )
                 .map_err(|err| LyonError::Tessellation(err.to_string()))?;
             builder.finish()
         }
@@ -789,13 +1169,16 @@ pub mod lyon {
     #[scarf(export)]
     pub fn stroke_svg(d: &str, opts: StrokeOptions) -> Result<Mesh, LyonError> {
         let path = parse_svg_path(d)?;
-        stroke_path(&path, opts)
+        stroke_path(&path, &opts)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::lyon::*;
+    use super::lyon::{
+        FillOptions, FillRule, LineCap, LineJoin, LyonError, Mesh, NormalVertex, Path, PathBuilder,
+        StrokeOptions, Transform, Triangle, Vertex, stroke_svg,
+    };
 
     fn mesh_area(mesh: &Mesh) -> f32 {
         mesh.triangles
@@ -807,6 +1190,18 @@ mod tests {
                 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs()
             })
             .sum()
+    }
+
+    fn default_stroke_opts() -> StrokeOptions {
+        StrokeOptions {
+            line_width: 2.0,
+            tolerance: 0.1,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        }
     }
 
     #[test]
@@ -864,10 +1259,110 @@ mod tests {
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 miter_limit: 4.0,
+                dash: Vec::new(),
+                dash_offset: 0.0,
             },
         )
         .unwrap();
         assert!(!mesh.vertices.is_empty());
         assert!(!mesh.triangles.is_empty());
+    }
+
+    #[test]
+    fn stroke_with_normals_provides_outward_normals() {
+        let path = Path::from_svg("M 0 0 L 20 0").unwrap();
+        let opts = default_stroke_opts();
+        let mesh = path.stroke_with_normals(opts.clone()).unwrap();
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.triangles.len(), 2);
+        for v in &mesh.vertices {
+            let len = (v.nx * v.nx + v.ny * v.ny).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "expected unit normal, got {v:?}");
+            assert!(v.nx.abs() < 1e-4);
+            assert!((v.ny.abs() - 1.0).abs() < 1e-4);
+        }
+
+        let err = path
+            .stroke_with_normals_into(opts.clone(), &mut [], &mut [])
+            .unwrap_err();
+        let LyonError::BufferTooSmall {
+            need_vertices,
+            need_triangles,
+        } = err
+        else {
+            panic!("expected BufferTooSmall, got {err:?}");
+        };
+        let mut verts = vec![
+            NormalVertex {
+                x: 0.0,
+                y: 0.0,
+                nx: 0.0,
+                ny: 0.0
+            };
+            need_vertices
+        ];
+        let mut tris = vec![
+            Triangle {
+                i0: 0,
+                i1: 0,
+                i2: 0
+            };
+            need_triangles
+        ];
+        let counts = path
+            .stroke_with_normals_into(opts, &mut verts, &mut tris)
+            .unwrap();
+        assert_eq!(counts.vertices, mesh.vertices.len());
+        assert_eq!(counts.triangles, mesh.triangles.len());
+    }
+
+    #[test]
+    fn transform_and_bounding_box() {
+        let empty = PathBuilder::new().build().unwrap();
+        let empty_box = empty.bounding_box();
+        assert_eq!(empty_box.min_x, 0.0);
+        assert_eq!(empty_box.min_y, 0.0);
+        assert_eq!(empty_box.max_x, 0.0);
+        assert_eq!(empty_box.max_y, 0.0);
+
+        let builder = PathBuilder::new();
+        builder.add_rect(2.0, 4.0, 10.0, 20.0).unwrap();
+        let path = builder.build().unwrap();
+        let bbox = path.bounding_box();
+        assert!((bbox.min_x - 2.0).abs() < 1e-5);
+        assert!((bbox.min_y - 4.0).abs() < 1e-5);
+        assert!((bbox.max_x - 12.0).abs() < 1e-5);
+        assert!((bbox.max_y - 24.0).abs() < 1e-5);
+
+        let transformed = path.transformed(Transform {
+            m11: 2.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 3.0,
+            m31: 10.0,
+            m32: -5.0,
+        });
+        let tbox = transformed.bounding_box();
+        assert!((tbox.min_x - 14.0).abs() < 1e-5);
+        assert!((tbox.min_y - 7.0).abs() < 1e-5);
+        assert!((tbox.max_x - 34.0).abs() < 1e-5);
+        assert!((tbox.max_y - 67.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dashed_stroke_splits_segments() {
+        let path = Path::from_svg("M 0 0 L 100 0").unwrap();
+        let solid = path.stroke(default_stroke_opts()).unwrap();
+        let mut dashed_opts = default_stroke_opts();
+        dashed_opts.dash = vec![10.0, 10.0];
+        let dashed = path.stroke(dashed_opts).unwrap();
+        assert_eq!(solid.triangles.len(), 2);
+        assert_eq!(dashed.triangles.len(), 10);
+
+        let mut odd_opts = default_stroke_opts();
+        odd_opts.dash = vec![10.0];
+        odd_opts.dash_offset = 5.0;
+        let odd_dashed = path.stroke(odd_opts).unwrap();
+        assert!(odd_dashed.triangles.len() > solid.triangles.len());
     }
 }

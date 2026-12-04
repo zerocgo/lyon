@@ -14,7 +14,7 @@ license = "MIT"
 [workspace.dependencies]
 lyon_path = "1.0"
 lyon_tessellation = "1.0"
-scarf = { git = "https://github.com/ekesti/scarf", rev = "c7617e1" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "2dcade6" }
 svgtypes = "0.16"
 
 [workspace.lints.clippy]

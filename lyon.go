@@ -1,11 +1,19 @@
 package lyon
 
+// IdentityTransform returns the 2D identity affine transform.
+func IdentityTransform() Transform {
+	return Transform{
+		M11: 1,
+		M22: 1,
+	}
+}
+
 // DefaultFillOptions returns the standard fill tessellation options
 // (0.1 tolerance, non-zero winding rule).
 func DefaultFillOptions() FillOptions {
 	return FillOptions{
 		Tolerance: 0.1,
-		FillRule:  FillRuleNonZero{},
+		FillRule:  FillRuleNonZero,
 	}
 }
 
@@ -15,8 +23,8 @@ func DefaultStrokeOptions() StrokeOptions {
 	return StrokeOptions{
 		LineWidth:  1.0,
 		Tolerance:  0.1,
-		LineCap:    LineCapButt{},
-		LineJoin:   LineJoinMiter{},
+		LineCap:    LineCapButt,
+		LineJoin:   LineJoinMiter,
 		MiterLimit: 4.0,
 	}
 }

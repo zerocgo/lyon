@@ -30,8 +30,8 @@ func TestGeneratedABIContract(t *testing.T) {
 	}
 
 	layouts := lib.PodLayouts()
-	if len(layouts) != 4 {
-		t.Fatalf("pod layout count = %d, want 4", len(layouts))
+	if len(layouts) != 7 {
+		t.Fatalf("pod layout count = %d, want 7", len(layouts))
 	}
 	{
 		var v Point
@@ -52,8 +52,43 @@ func TestGeneratedABIContract(t *testing.T) {
 		}
 	}
 	{
+		var v NormalVertex
+		if err := scarf.VerifyPodLayout(layouts[2], "NormalVertex", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "x", Offset: unsafe.Offsetof(v.X)},
+			{Name: "y", Offset: unsafe.Offsetof(v.Y)},
+			{Name: "nx", Offset: unsafe.Offsetof(v.Nx)},
+			{Name: "ny", Offset: unsafe.Offsetof(v.Ny)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
+		var v Transform
+		if err := scarf.VerifyPodLayout(layouts[3], "Transform", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "m11", Offset: unsafe.Offsetof(v.M11)},
+			{Name: "m12", Offset: unsafe.Offsetof(v.M12)},
+			{Name: "m21", Offset: unsafe.Offsetof(v.M21)},
+			{Name: "m22", Offset: unsafe.Offsetof(v.M22)},
+			{Name: "m31", Offset: unsafe.Offsetof(v.M31)},
+			{Name: "m32", Offset: unsafe.Offsetof(v.M32)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
+		var v Rect
+		if err := scarf.VerifyPodLayout(layouts[4], "Rect", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "min_x", Offset: unsafe.Offsetof(v.MinX)},
+			{Name: "min_y", Offset: unsafe.Offsetof(v.MinY)},
+			{Name: "max_x", Offset: unsafe.Offsetof(v.MaxX)},
+			{Name: "max_y", Offset: unsafe.Offsetof(v.MaxY)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
 		var v Triangle
-		if err := scarf.VerifyPodLayout(layouts[2], "Triangle", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+		if err := scarf.VerifyPodLayout(layouts[5], "Triangle", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
 			{Name: "i0", Offset: unsafe.Offsetof(v.I0)},
 			{Name: "i1", Offset: unsafe.Offsetof(v.I1)},
 			{Name: "i2", Offset: unsafe.Offsetof(v.I2)},
@@ -63,7 +98,7 @@ func TestGeneratedABIContract(t *testing.T) {
 	}
 	{
 		var v MeshCounts
-		if err := scarf.VerifyPodLayout(layouts[3], "MeshCounts", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+		if err := scarf.VerifyPodLayout(layouts[6], "MeshCounts", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
 			{Name: "vertices", Offset: unsafe.Offsetof(v.Vertices)},
 			{Name: "triangles", Offset: unsafe.Offsetof(v.Triangles)},
 		}); err != nil {
