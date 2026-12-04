@@ -1,0 +1,19 @@
+[package]
+name = "zerocgo-lyon"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "zerocgo_lyon"
+
+[dependencies]
+lyon_path = { workspace = true }
+lyon_tessellation = { workspace = true }
+scarf = { workspace = true }
+svgtypes = { workspace = true }
+
+[lints]
+workspace = true
