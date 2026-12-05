@@ -53,13 +53,13 @@ if err != nil {
 
 #### Benchmarks
 
-Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, release `cdylib` with `lto = "thin"`):
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
 
-| Workload | Native Rust | `zerocgo/lyon` | Pure Go (`tdewolff/canvas`) | Speedup vs Go |
-| --- | ---: | ---: | ---: | ---: |
-| Rounded rect `FillInto` | `1.95 µs` | `2.06 µs` (`0 B`) | - | - |
-| 32-bezier star `FillInto` (vs `Flatten`) | `77.7 µs` | `73.1 µs` (`0 B`) | `153.8 µs` (`412 KB`) | **2.1×** |
-| 32-bezier star `StrokeInto` | `49.9 µs` | `48.4 µs` (`0 B`) | `1.61 ms` (`2.02 MB`) | **33.3×** |
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| Rounded rect `FillInto` | `2.60 µs` | `0 B` (`0 allocs`) |
+| 32-bezier star `FillInto` | `41.3 µs` | `0 B` (`0 allocs`) |
+| 32-bezier star `StrokeInto` | `25.1 µs` | `0 B` (`0 allocs`) |
 
 ### License
 

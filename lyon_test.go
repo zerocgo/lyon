@@ -10,7 +10,7 @@ import (
 	"github.com/zerocgo/lyon"
 )
 
-func initTestLib(t *testing.T) {
+func initTestLib(t testing.TB) {
 	t.Helper()
 	if libPath := os.Getenv("SCARF_TEST_LIB"); libPath != "" {
 		if err := lyon.Init(scarf.WithPath(libPath)); err != nil {
