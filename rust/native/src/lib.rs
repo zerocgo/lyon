@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use lyon_path::builder::BorderRadii;
-use lyon_path::geom::{
-    Angle, ArcFlags, Box2D, CubicBezierSegment, QuadraticBezierSegment, SvgArc, point, vector,
-};
+use lyon_path::geom::{Angle, Box2D, CubicBezierSegment, QuadraticBezierSegment, point, vector};
+#[cfg(feature = "svg")]
+use lyon_path::geom::{ArcFlags, SvgArc};
 use lyon_path::iterator::PathIterator;
 use lyon_path::{PathEvent, Winding};
 use lyon_tessellation::{
@@ -12,18 +12,20 @@ use lyon_tessellation::{
     GeometryBuilderError, StrokeGeometryBuilder, StrokeTessellator, StrokeVertex, VertexBuffers,
     VertexId,
 };
+#[cfg(feature = "svg")]
 use svgtypes::{PathParser, PathSegment};
 
 #[scarf::bridge]
 #[allow(clippy::needless_pass_by_value)]
 pub mod lyon {
     use super::{
-        Angle, ArcFlags, BorderRadii, Box2D, BuffersBuilder, Cow, CubicBezierSegment,
-        FillGeometryBuilder, FillTessellator, FillVertex, GeometryBuilder, GeometryBuilderError,
-        Mutex, PathEvent, PathIterator, PathParser, PathSegment, QuadraticBezierSegment,
-        StrokeGeometryBuilder, StrokeTessellator, StrokeVertex, SvgArc, VertexBuffers, VertexId,
-        Winding, point, vector,
+        Angle, BorderRadii, Box2D, BuffersBuilder, Cow, CubicBezierSegment, FillGeometryBuilder,
+        FillTessellator, FillVertex, GeometryBuilder, GeometryBuilderError, Mutex, PathEvent,
+        PathIterator, QuadraticBezierSegment, StrokeGeometryBuilder, StrokeTessellator,
+        StrokeVertex, VertexBuffers, VertexId, Winding, point, vector,
     };
+    #[cfg(feature = "svg")]
+    use super::{ArcFlags, PathParser, PathSegment, SvgArc};
 
     #[scarf(pod)]
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -642,6 +644,7 @@ pub mod lyon {
         Ok(buffers_to_normal_mesh(buffers))
     }
 
+    #[cfg(feature = "svg")]
     fn parse_svg_path(d: &str) -> Result<lyon_path::Path, LyonError> {
         let mut builder = lyon_path::Path::builder();
         let mut current = point(0.0_f32, 0.0_f32);
@@ -861,6 +864,13 @@ pub mod lyon {
             builder.end(false);
         }
         Ok(builder.build())
+    }
+
+    #[cfg(not(feature = "svg"))]
+    fn parse_svg_path(_d: &str) -> Result<lyon_path::Path, LyonError> {
+        Err(LyonError::InvalidPath(
+            "zerocgo-lyon built without `svg` feature".to_string(),
+        ))
     }
 
     impl PathBuilder {

@@ -13,7 +13,12 @@ name = "zerocgo_lyon"
 lyon_path = { workspace = true }
 lyon_tessellation = { workspace = true }
 scarf = { workspace = true }
-svgtypes = { workspace = true }
+svgtypes = { workspace = true, optional = true }
+
+[features]
+default = ["svg"]
+full = ["svg"]
+svg = ["dep:svgtypes"]
 
 [lints]
 workspace = true
